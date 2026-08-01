@@ -1,0 +1,464 @@
+'use client';
+import { useEffect } from 'react';
+import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
+import L from 'leaflet';
+import type { CalculatedRoute, Destination, Passenger } from '@/lib/types';
+
+function icon(label: string | number, color = '#0F172A') {
+  return L.divIcon({
+    html: `<div style="background:${color};color:white;border-radius:50%;width:30px;height:30px;display:flex;align-items:center;justify-content:center;font-weight:700;border:2px solid white;box-shadow:0 2px 8px rgba(0,0,0,.35)">${label}</div>`,
+    className: '', iconSize: [30, 30], iconAnchor: [15, 15],
+  });
+}
+
+function FitRoute({ points }: { points: [number, number][] }) {
+  const map = useMap();
+  useEffect(() => { if (points.length > 1) map.fitBounds(points, { padding: [35, 35] }); }, [map, points]);
+  return null;
+}
+
+export default function RouteMap({ passengers, destination, route }: { passengers: Passenger[]; destination: Destination; route: CalculatedRoute | null }) {
+  const center: [number, number] = route?.points[0] || [passengers[0].lat, passengers[0].lng];
+  return (
+    <MapContainer center={center} zoom={12} style={{ height: '100%', width: '100%' }}>
+      <TileLayer attribution='&copy; OpenStreetMap katkıda bulunanlar' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+      <TileLayer attribution='Traffic &copy; TomTom' url="/api/traffic-tiles/{z}/{x}/{y}" opacity={0.78} />
+      {route?.points?.length ? <><Polyline positions={route.points} color="#0EA5E9" weight={7} opacity={0.92} /><FitRoute points={route.points} /></> : null}
+      {passengers.map((p, i) => <Marker key={p.id} position={[p.lat, p.lng]} icon={icon(i + 1)}><Popup><b>{i + 1}. {p.full_name}</b><br />{p.address}</Popup></Marker>)}
+      <Marker position={[destination.lat, destination.lng]} icon={icon('🏁', '#06B6D4')}><Popup><b>{destination.name}</b><br />{destination.address}</Popup></Marker>
+    </MapContainer>
+  );
+}
+
+import type { CalculatedRoute, LatLng, Passenger } from './types';
+
+export function heuristicOrder(passengers: Passenger[], destination: LatLng): Passenger[] {
+  if (!passengers.length) return [];
+  const remaining = [...passengers];
+  remaining.sort((a, b) => distanceSq(b, destination) - distanceSq(a, destination));
+  const ordered: Passenger[] = [remaining.shift()!];
+  while (remaining.length) {
+    const last = ordered[ordered.length - 1];
+    let best = 0;
+    for (let i = 1; i < remaining.length; i++) {
+      if (distanceSq(last, remaining[i]) < distanceSq(last, remaining[best])) best = i;
+    }
+    ordered.push(remaining.splice(best, 1)[0]);
+  }
+  return ordered;
+}
+
+function distanceSq(a: LatLng, b: LatLng) {
+  const x = a.lat - b.lat;
+  const y = a.lng - b.lng;
+  return x * x + y * y;
+}
+
+export async function calculateRoadRoute(order: Passenger[], destination: LatLng): Promise<CalculatedRoute> {
+  const res = await fetch('/api/route', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ points: [...order, destination] }),
+    cache: 'no-store',
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || 'Rota hesaplanamadı');
+  return body;
+}
+
+export function formatClock(start: string, elapsedSeconds: number) {
+  const [h, m] = start.split(':').map(Number);
+  const date = new Date();
+  date.setHours(h || 0, m || 0, 0, 0);
+  date.setSeconds(date.getSeconds() + elapsedSeconds);
+  return date.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+}
+
+import { createClient } from '@supabase/supabase-js';
+
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+if (!url || !key) throw new Error('Supabase ortam değişkenleri eksik');
+export const supabase = createClient(url, key);
+
+export interface LatLng { lat: number; lng: number }
+export interface Passenger extends LatLng { id: string; full_name: string; address: string }
+export interface Destination extends LatLng { id: string; name: string; address: string }
+export interface Vehicle { id: string; plate: string; model: string }
+export interface Driver { id: string; full_name: string }
+
+export interface RouteLeg {
+  points: [number, number][];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+}
+
+export interface CalculatedRoute {
+  points: [number, number][];
+  legs: RouteLeg[];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+  noTrafficTravelTimeSeconds: number;
+}
+
+import { NextRequest } from 'next/server';
+
+interface Point { lat: number; lng: number }
+
+export async function POST(req: NextRequest) {
+  const apiKey = process.env.TOMTOM_API_KEY;
+  if (!apiKey) return Response.json({ error: 'TOMTOM_API_KEY tanımlı değil' }, { status: 500 });
+
+  const body = await req.json().catch(() => null) as { points?: Point[] } | null;
+  const points = body?.points;
+  if (!points || points.length < 2) return Response.json({ error: 'En az iki nokta gerekli' }, { status: 400 });
+  if (points.length > 150) return Response.json({ error: 'En fazla 150 nokta desteklenir' }, { status: 400 });
+
+  const locations = points.map((p) => `${p.lat},${p.lng}`).join(':');
+  const params = new URLSearchParams({
+    key: apiKey,
+    traffic: 'true',
+    travelMode: 'car',
+    routeType: 'fastest',
+    routeRepresentation: 'polyline',
+    computeTravelTimeFor: 'all',
+    instructionsType: 'text',
+    language: 'tr-TR',
+  });
+  const url = `https://api.tomtom.com/routing/1/calculateRoute/${locations}/json?${params}`;
+
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || !data.routes?.length) {
+      return Response.json({ error: data?.detailedError?.message || 'TomTom rota isteği başarısız' }, { status: 502 });
+    }
+    const route = data.routes[0];
+    const legs = (route.legs || []).map((leg: any) => ({
+      points: (leg.points || []).map((p: any) => [p.latitude, p.longitude]),
+      lengthMeters: leg.summary?.lengthInMeters || 0,
+      travelTimeSeconds: leg.summary?.travelTimeInSeconds || 0,
+      trafficDelaySeconds: leg.summary?.trafficDelayInSeconds || 0,
+    }));
+    return Response.json({
+      points: legs.flatMap((leg: any, index: number) => index ? leg.points.slice(1) : leg.points),
+      legs,
+      lengthMeters: route.summary?.lengthInMeters || 0,
+      travelTimeSeconds: route.summary?.travelTimeInSeconds || 0,
+      trafficDelaySeconds: route.summary?.trafficDelayInSeconds || 0,
+      noTrafficTravelTimeSeconds: route.summary?.noTrafficTravelTimeInSeconds || route.summary?.historicalTrafficTravelTimeInSeconds || 0,
+    });
+  } catch (error) {
+    return Response.json({ error: 'Rota servisine ulaşılamadı', detail: String(error) }, { status: 500 });
+  }
+}
+
+import { NextRequest } from 'next/server';
+export async function GET(req: NextRequest) {
+  const q = new URL(req.url).searchParams;import type { CalculatedRoute, LatLng, Passenger } from './types';
+
+export function heuristicOrder(passengers: Passenger[], destination: LatLng): Passenger[] {
+  if (!passengers.length) return [];
+  const remaining = [...passengers];
+  remaining.sort((a, b) => distanceSq(b, destination) - distanceSq(a, destination));
+  const ordered: Passenger[] = [remaining.shift()!];
+  while (remaining.length) {
+    const last = ordered[ordered.length - 1];
+    let best = 0;
+    for (let i = 1; i < remaining.length; i++) {
+      if (distanceSq(last, remaining[i]) < distanceSq(last, remaining[best])) best = i;
+    }
+    ordered.push(remaining.splice(best, 1)[0]);
+  }
+  return ordered;
+}
+
+function distanceSq(a: LatLng, b: LatLng) {
+  const x = a.lat - b.lat;
+  const y = a.lng - b.lng;
+  return x * x + y * y;
+}
+
+export async function calculateRoadRoute(order: Passenger[], destination: LatLng): Promise<CalculatedRoute> {
+  const res = await fetch('/api/route', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ points: [...order, destination] }),
+    cache: 'no-store',
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || 'Rota hesaplanamadı');
+  return body;
+}
+
+export function formatClock(start: string, elapsedSeconds: number) {
+  const [h, m] = start.split(':').map(Number);
+  const date = new Date();
+  date.setHours(h || 0, m || 0, 0, 0);
+  date.setSeconds(date.getSeconds() + elapsedSeconds);
+  return date.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+}
+
+import { createClient } from '@supabase/supabase-js';
+
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+if (!url || !key) throw new Error('Supabase ortam değişkenleri eksik');
+export const supabase = createClient(url, key);
+
+export interface LatLng { lat: number; lng: number }
+export interface Passenger extends LatLng { id: string; full_name: string; address: string }
+export interface Destination extends LatLng { id: string; name: string; address: string }
+export interface Vehicle { id: string; plate: string; model: string }
+export interface Driver { id: string; full_name: string }
+
+export interface RouteLeg {
+  points: [number, number][];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+}
+
+export interface CalculatedRoute {
+  points: [number, number][];
+  legs: RouteLeg[];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+  noTrafficTravelTimeSeconds: number;
+}
+'use client';
+import { useEffect } from 'react';
+import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
+import L from 'leaflet';
+import type { CalculatedRoute, Destination, Passenger } from '@/lib/types';
+
+function icon(label: string | number, color = '#0F172A') {
+  return L.divIcon({
+    html: `<div style="background:${color};color:white;border-radius:50%;width:30px;height:30px;display:flex;align-items:center;justify-content:center;font-weight:700;border:2px solid white;box-shadow:0 2px 8px rgba(0,0,0,.35)">${label}</div>`,
+    className: '', iconSize: [30, 30], iconAnchor: [15, 15],
+  });
+}
+
+function FitRoute({ points }: { points: [number, number][] }) {
+  const map = useMap();
+  useEffect(() => { if (points.length > 1) map.fitBounds(points, { padding: [35, 35] }); }, [map, points]);
+  return null;
+}
+
+export default function RouteMap({ passengers, destination, route }: { passengers: Passenger[]; destination: Destination; route: CalculatedRoute | null }) {
+  const center: [number, number] = route?.points[0] || [passengers[0].lat, passengers[0].lng];
+  return (
+    <MapContainer center={center} zoom={12} style={{ height: '100%', width: '100%' }}>
+      <TileLayer attribution='&copy; OpenStreetMap katkıda bulunanlar' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+      <TileLayer attribution='Traffic &copy; TomTom' url="/api/traffic-tiles/{z}/{x}/{y}" opacity={0.78} />
+      {route?.points?.length ? <><Polyline positions={route.points} color="#0EA5E9" weight={7} opacity={0.92} /><FitRoute points={route.points} /></> : null}
+      {passengers.map((p, i) => <Marker key={p.id} position={[p.lat, p.lng]} icon={icon(i + 1)}><Popup><b>{i + 1}. {p.full_name}</b><br />{p.address}</Popup></Marker>)}
+      <Marker position={[destination.lat, destination.lng]} icon={icon('🏁', '#06B6D4')}><Popup><b>{destination.name}</b><br />{destination.address}</Popup></Marker>
+    </MapContainer>
+  );
+}
+
+  const lat = q.get('lat'); const lon = q.get('lon');
+  const key = process.env.TOMTOM_API_KEY;
+  if (!lat || !lon) return Response.json({ error: 'lat/lon gerekli' }, { status: 400 });
+  if (!key) return Response.json({ error: 'TOMTOM_API_KEY tanımlı değil' }, { status: 500 });
+  const url = `https://api.tomtom.com/traffic/services/4/floexport async function GET(_: Request, context: { params: { z: string; x: string; y: string } }) {
+  const key = process.env.TOMTOM_API_KEY;
+  if (!key) return new Response('TOMTOM_API_KEY eksik', { status: 500 });
+  const { z, x, y } = context.params;
+  const url = `https://api.tomtom.com/traffic/map/4/tile/flow/relative0/${z}/${x}/${y}.png?key=${key}`;
+  const res = await fetch(url, { next: { revalidate: 60 } });
+  if (!res.ok) return new Response('Trafik katmanı alınamadı', { status: 502 });
+  return new Response(await res.arrayBuffer(), {
+    headers: { 'content-type': 'image/png', 'cache-control': 'public, s-maxage=60, stale-while-revalidate=120' },
+  });
+}import { NextRequest } from 'next/server';
+export async function GET(req: NextRequest) {
+  const q = new URL(req.url).searchParams;
+  const lat = q.get('lat'); const lon = q.get('lon');
+  const key = process.env.TOMTOM_API_KEY;
+  if (!lat || !lon) return Response.json({ error: 'lat/lon gerekli' }, { status: 400 });
+  if (!key) return Response.json({ error: 'TOMTOM_API_KEY tanımlı değil' }, { status: 500 });
+  const url = `https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json?key=${key}&point=${lat},${lon}`;
+  const res = await fetch(url, { cache: 'no-store' });
+  const data = await res.json();
+  if (!res.ok || !data.flowSegmentData) return Response.json({ error: 'TomTom flow isteği başarısız' }, { status: 502 });
+  const s = data.flowSegmentData;
+  return Response.json({ currentSpeed: s.currentSpeed, freeFlowSpeed: s.freeFlowSpeed, confidence: s.confidence, roadClosure: s.roadClosure });
+}
+
+wSegmentData/absolute/10/json?key=${key}&point=${lat},${lon}`;
+  const res = await fetch(url, { cache: 'no-store' });import { NextRequest } from 'next/server';
+export async function GET(req: NextRequest) {
+  const bbox = new URL(req.url).searchParams.get('bbox');
+  const key = process.env.TOMTOM_API_KEY;
+  if (!bbox) return Response.json({ error: 'bbox gerekli' }, { status: 400 });
+  if (!key) return Response.json({ error: 'TOMTOM_API_KEY tanımlı değil' }, { status: 500 });
+  const fields = encodeURIComponent('{incidents{type,geometry{type,coordinates},properties{iconCategory,magnitudeOfDelay,delay,events{description},from,to}}}');
+  const url = `https://api.tomtom.com/traffic/services/5/incidentDetails?key=${key}&bbox=${bbox}&fields=${fields}&language=tr-TR&timeValidityFilter=present`;
+  const res = await fetch(url, { cache: 'no-store' });
+  return new Response(await res.text(), { status: res.ok ? 200 : 502, headers: { 'content-type': 'application/json' } });
+}
+import { NextRequest } from 'next/server';
+
+interface Point { lat: number; lng: number }
+
+export async function POST(req: NextRequest) {
+  const apiKey = process.env.TOMTOM_API_KEY;
+  if (!apiKey) return Response.json({ error: 'TOMTOM_API_KEY tanımlı değil' }, { status: 500 });
+
+  const body = await req.json().catch(() => null) as { points?: Point[] } | null;
+  const points = body?.points;
+  if (!points || points.length < 2) return Response.json({ error: 'En az iki nokta gerekli' }, { status: 400 });
+  if (points.length > 150) return Response.json({ error: 'En fazla 150 nokta desteklenir' }, { status: 400 });
+
+  const locations = points.map((p) => `${p.lat},${p.lng}`).join(':');
+  const params = new URLSearchParams({
+    key: apiKey,
+    traffic: 'true',
+    travelMode: 'car',
+    routeType: 'fastest',
+    routeRepresentation: 'polyline',
+    computeTravelTimeFor: 'all',
+    instructionsType: 'text',
+    language: 'tr-TR',
+  });
+  const url = `https://api.tomtom.com/routing/1/calculateRoute/${locations}/json?${params}`;
+
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || !data.routes?.length) {
+      return Response.json({ error: data?.detailedError?.message || 'TomTom rota isteği başarısız' }, { status: 502 });
+    }
+    const route = data.routes[0];
+    const legs = (route.legs || []).map((leg: any) => ({
+      points: (leg.points || []).map((p: any) => [p.latitude, p.longitude]),
+      lengthMeters: leg.summary?.lengthInMeters || 0,
+      travelTimeSeconds: leg.summary?.travelTimeInSeconds || 0,
+      trafficDelaySeconds: leg.summary?.trafficDelayInSeconds || 0,
+    }));
+    return Response.json({
+      points: legs.flatMap((leg: any, index: number) => index ? leg.points.slice(1) : leg.points),
+      legs,
+      lengthMeters: route.summary?.lengthInMeters || 0,
+      travelTimeSeconds: route.summary?.travelTimeInSeconds || 0,
+      trafficDelaySeconds: route.summary?.trafficDelayInSeconds || 0,
+      noTrafficTravelTimeSeconds: route.summary?.noTrafficTravel'use client';
+import { useEffect } from 'react';
+import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
+import L from 'leaflet';
+import type { CalculatedRoute, Destination, Passenger } from '@/lib/types';
+
+function icon(label: string | number, color = '#0F172A') {
+  return L.divIcon({
+    html: `<div style="background:${color};color:white;border-radius:50%;width:30px;height:30px;display:flex;align-items:center;justify-content:center;font-weight:700;border:2px solid white;box-shadow:0 2px 8px rgba(0,0,0,.35)">${label}</div>`,
+    className: '', iconSize: [30, 30], iconAnchor: [15, 15],
+  });
+}
+
+function FitRoute({ points }: { points: [number, number][] }) {
+  const map = useMap();
+  useEffect(() => { if (points.length > 1) map.fitBounds(points, { padding: [35, 35] }); }, [map, points]);
+  return null;
+}
+
+export default function RouteMap({ passengers, destination, route }: { passengers: Passenger[]; destination: Destination; route: CalculatedRoute | null }) {
+  const center: [number, number] = route?.points[0] || [passengers[0].lat, passengers[0].lng];
+  return (
+    <MapContainer center={center} zoom={12} style={{ height: '100%', width: '100%' }}>
+      <TileLayer attribution='&copy; OpenStreetMap katkıda bulunanlar' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+      <TileLayer attribution='Traffic &copy; TomTom' url="/api/traffic-tiles/{z}/{x}/{y}" opacity={0.78} />
+      {route?.points?.length ? <><Polyline positions={route.points} color="#0EA5E9" weight={7} opacity={0.92} /><FitRoute points={route.points} /></> : null}
+      {passengers.map((p, i) => <Marker key={p.id} position={[p.lat, p.lng]} icon={icon(i + 1)}><Popup><b>{i + 1}. {p.full_name}</b><br />{p.address}</Popup></Marker>)}
+      <Marker position={[destination.lat, destination.lng]} icon={icon('🏁', '#06B6D4')}><Popup><b>{destination.name}</b><br />{destination.address}</Popup></Marker>
+    </MapContainer>
+  );
+}
+TimeInSeconds || route.summary?.historicalTrafficTravelTimeInSeconds || 0,
+    });
+  } catch (error) {import type { CalculatedRoute, LatLng, Passenger } from './types';
+
+export function heuristicOrder(passengers: Passenger[], destination: LatLng): Passenger[] {
+  if (!passengers.length) return [];
+  const remaining = [...passengers];
+  remaining.sort((a, b) => distanceSq(b, destination) - distanceSq(a, destination));
+  const ordered: Passenger[] = [remaining.shift()!];
+  while (remaining.length) {
+    const last = ordered[ordered.length - 1];
+    let best = 0;
+    for (let i = 1; i < remaining.length; i++) {
+      if (distanceSq(last, remaining[i]) < distanceSq(last, remaining[best])) best = i;
+    }
+    ordered.push(remaining.splice(best, 1)[0]);
+  }
+  return ordered;
+}
+
+function distanceSq(a: LatLng, b: LatLng) {
+  const x = a.lat - b.lat;
+  const y = a.lng - b.lng;
+  return x * x + y * y;
+}
+
+export async function calculateRoadRoute(order: Passenger[], destination: LatLng): Promise<CalculatedRoute> {
+  const res = await fetch('/api/route', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ points: [...order, destination] }),
+    cache: 'no-store',
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || 'Rota hesaplanamadı');
+  return body;
+}
+
+export function formatClock(start: string, elapsedSeconds: number) {
+  const [h, m] = start.split(':').map(Number);
+  const date = new Date();
+  date.setHours(h || 0, m || 0, 0, 0);
+  date.setSeconds(date.getSeconds() + elapsedSeconds);
+  return date.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+}
+
+import { createClient } from '@supabase/supabase-js';
+
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+if (!url || !key) throw new Error('Supabase ortam değişkenleri eksik');
+export const supabase = createClient(url, key);
+
+export interface LatLng { lat: number; lng: number }
+export interface Passenger extends LatLng { id: string; full_name: string; address: string }
+export interface Destination extends LatLng { id: string; name: string; address: string }
+export interface Vehicle { id: string; plate: string; model: string }
+export interface Driver { id: string; full_name: string }
+
+export interface RouteLeg {
+  points: [number, number][];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+}
+
+export interface CalculatedRoute {
+  points: [number, number][];
+  legs: RouteLeg[];
+  lengthMeters: number;
+  travelTimeSeconds: number;
+  trafficDelaySeconds: number;
+  noTrafficTravelTimeSeconds: number;
+}
+
+    return Response.json({ error: 'Rota servisine ulaşılamadı', detail: String(error) }, { status: 500 });
+  }
+}
+
+  const data = await res.json();
+  if (!res.ok || !data.flowSegmentData) return Response.json({ error: 'TomTom flow isteği başarısız' }, { status: 502 });
+  const s = data.flowSegmentData;
+  return Response.json({ currentSpeed: s.currentSpeed, freeFlowSpeed: s.freeFlowSpeed, confidence: s.confidence, roadClosure: s.roadClosure });
+}
